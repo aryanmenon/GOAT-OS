@@ -1,92 +1,120 @@
-*Concepts you may want to Google beforehand: freestanding, uint32_t, size_t*
+# GOAT-OS
 
-**Goal: Fix miscellaneous issues with our code**
+A bootable x86 operating system built from scratch in C and x86 Assembly — no Linux, no libraries, no shortcuts.
 
-The OSDev wiki has a section [which describes some issues with
-JamesM's tutorial](http://wiki.osdev.org/James_Molloy%27s_Tutorial_Known_Bugs).
-Since we followed his tutorial for lessons 18-22 (interrupts through malloc), we'll
-need to make sure we fix any of the issues before moving on.
+Built to understand how computers actually work at the lowest level: from BIOS handoff through protected mode switching, interrupt handling, device drivers, and an interactive shell.
 
-1. Wrong CFLAGS
----------------
+---
 
-We add  `-ffreestanding` when compiling `.o` files, which includes `kernel_entry.o` and thus
-`kernel.bin` and `os-image.bin`.
+## What It Does
 
-Before, we disabled libgcc (not libc) through the use of `-nostdlib` and we didn't re-enable
-it for linking. Since this is tricky, we'll delete `-nostdlib`
+| Feature | Implementation |
+|---|---|
+| Bootloader | 512-byte x86 Assembly boot sector |
+| Protected mode | GDT setup, CR0 flip, far jump pipeline flush |
+| Kernel | Written in C, loaded at 0x1000 |
+| Video driver | Direct VGA buffer access at 0xb8000 |
+| Interrupt system | IDT with 256 entries, ISRs and IRQs |
+| Timer | PIT driver via port I/O (IRQ0) |
+| Keyboard | Scancode translation table (IRQ1) |
+| Shell | Interactive command input and parsing |
+| Memory allocator | Page-aligned bump allocator (kmalloc) |
+| Debugging | GDB remote debugging via QEMU |
 
-`-nostdinc` was also passed to gcc, but we will need it for step 3, so let's delete it.
+---
 
+## Architecture
+BIOS
+└── Bootloader (boot/bootsect.asm)
+├── Loads kernel from disk into 0x1000
+├── Sets up GDT
+├── Switches to 32-bit protected mode
+└── Jumps to kernel entry point
+└── Kernel (kernel/kernel.c)
+├── IDT — 256 interrupt handlers
+├── PIC remapping (IRQs 0-15 → 32-47)
+├── Timer driver (cpu/timer.c)
+├── Keyboard driver (drivers/keyboard.c)
+├── Video driver (drivers/screen.c)
+└── Shell (kernel/kernel.c)
+---
 
-2. kernel.c `main()` function
------------------------------
+## Build and Run
 
-Modify `kernel/kernel.c` and change `main()` to `kernel_main()` since gcc recognizes "main" as 
-a special keyword and we don't want to mess with that.
+### Requirements
 
-Change `boot/kernel_entry.asm` to point to the new name accordingly.
+```bash
+sudo apt install build-essential nasm qemu-system-x86 gdb
+```
 
-To fix the `i386-elf-ld: warning: cannot find entry symbol _start; defaulting to 0000000000001000`
-warning message, add a `global _start;` and define the `_start:` label in `boot/kernel_entry.asm`.
+### Run
 
+```bash
+make
+make run
+```
 
-3. Reinvented datatypes
------------------------
+### Debug with GDB
 
-It looks like it was a bad idea to define non-standard data types like `u32` and such, since
-C99 introduces standard fixed-width data types like `uint32_t`
+```bash
+make debug
+# In GDB:
+# b kernel_main
+# continue
+# next
+# print *video_memory
+```
 
-We need to include `<stdint.h>` which works even in `-ffreestanding` (but requires stdlibs)
-and use those data types instead of our own, then delete them on `type.h`
+---
 
-We also delete the underscores around `__asm__` and `__volatile__` since they aren't needed.
+## Shell Commands
 
+| Command | Result |
+|---|---|
+| `PAGE` | Allocate a 4KB page via kmalloc, print address |
+| `END` | Halt the CPU |
+| anything else | Echo back to screen |
 
-4. Improperly aligned `kmalloc`
--------------------------------
+---
 
-First, since `kmalloc` uses a size parameter, we'll use the correct data type `size_t` instead
-of `u32int_t`. `size_t` should be used for all parameters which "count" stuff and cannot be
-negative. Include `<stddef.h>`. 
+## Key Design Decisions
 
-We will fix our `kmalloc` in the future, making it a proper memory manager and aligning data types.
-For now, it will always return a new page-aligned memory block.
+**Why a bump allocator for kmalloc?**
+A simple pointer-increment allocator is sufficient for early kernel boot allocation. No fragmentation complexity needed at this stage — the kernel allocates a handful of structures at boot and never frees them.
 
+**Why identity-map the kernel at 0x1000?**
+Keeps the bootloader at 0x7C00 (BIOS standard) and the kernel safely above it with room for the IVT and BIOS data area below. Clean separation of concerns.
 
-5. Missing functions
---------------------
+**Why remap the PIC to IRQs 32-47?**
+Default PIC mapping (IRQs 0-15) conflicts with CPU exception vectors 0-31. Remapping avoids ambiguity in the IDT — every interrupt number maps unambiguously to either a CPU exception or a hardware IRQ.
 
-We will implement the missing `mem*` functions in following lessons
+**Why pass registers_t as a pointer to interrupt handlers?**
+The C ABI allows callees to modify stack contents. Passing the struct by value means the handler could corrupt the saved register state. Passing by pointer ensures the handler operates on the actual saved context.
 
+---
 
-6. Interrupt handlers
----------------------
-`cli` is redundant, since we already established on the IDT entries if interrupts
-are enabled within a handler using the `idt_gate_t` flags.
+## Project Structure
+boot/        — bootloader, GDT, protected mode switch
+cpu/         — IDT, ISRs, IRQs, ports, timer
+drivers/     — keyboard, screen
+kernel/      — kernel main, shell
+libc/        — mem, string utilities
+---
 
-`sti` is also redundant, as `iret` loads the eflags value from the stack, which contains a 
-bit telling whether interrupts are on or off.
-In other words the interrupt handler automatically restores interrupts whether or not 
-interrupts were enabled before this interrupt
+## What I Learned
 
-On `cpu/isr.h`, `struct registers_t` has a couple issues. 
-First, the alleged `esp` is renamed to `useless`.
-The value is useless because it has to do with the current stack context, not what was interrupted.
-Then, we rename `useresp` to `esp`
+Every OS concept became concrete instead of abstract:
+- Memory addressing and segmentation from the CPU's perspective
+- How the BIOS hands off control and what "booting" actually means
+- Why protected mode exists and what the GDT actually does
+- How interrupts propagate from hardware through the PIC to your handler
+- Why calling conventions matter when the stack is all you have
 
-We add `cld` just before `call isr_handler` on `cpu/interrupt.asm` as suggested
-by the osdev wiki.
+---
 
-There is a final, important issue with `cpu/interrupt.asm`. The common stubs create an instance
-of `struct registers` on the stack and then call the C handler. But that breaks the ABI, since
-the stack belongs to the called function and they may change them as they please. It is needed
-to pass the struct as a pointer.
+## Resources
 
-To achieve this, edit `cpu/isr.h` and `cpu/isr.c` and change `registers_t r` into `registers_t *t`,
-then, instead of accessing the fields of the struct via `.`, access the fields of the pointer via `->`.
-Finally, in `cpu/interrupt.asm`, and add a `push esp` before calling both `isr_handler` and
-`irq_handler` -- remember to also `pop eax` to clear the pointer afterwards.
-
-Both current callbacks, the timer and the keyboard, also need to be changed to use a pointer to
-`registers_t`.
+- [cfenollosa/os-tutorial](https://github.com/cfenollosa/os-tutorial)
+- [OSDev Wiki](https://wiki.osdev.org)
+- [Operating Systems: Three Easy Pieces](https://ostep.org)
+- Intel x86 Software Developer Manual Vol 3
